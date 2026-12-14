@@ -1,0 +1,6 @@
+22 1 8:1 / / rw,relatime shared:1 - ext4 /dev/sda1 rw
+23 22 0:21 / /proc rw,nosuid,nodev,noexec,relatime shared:2 - proc proc rw
+24 22 0:22 / /run rw,nosuid,nodev,noexec,relatime shared:3 - tmpfs tmpfs rw,size=1638400k,mode=755
+25 24 0:45 / /run/containerd/io.containerd.runtime.v2.task/k8s.io/abc/rootfs rw,relatime - overlay overlay rw,lowerdir=/var/lib/l1:/var/lib/l2,upperdir=/var/lib/u,workdir=/var/lib/w
+26 22 0:46 / /var/lib/kubelet/pods/uid1/volumes/kubernetes.io~csi/v\040with\040space/mount rw,nosuid,nodev - fuse.gcsfuse gcsfuse rw,user_id=0,group_id=0
+27 22 0:47 /sub /mnt/bind ro master:4 - ext4 /dev/sdb1 rw
