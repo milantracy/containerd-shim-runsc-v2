@@ -1,0 +1,52 @@
+[package]
+name = "shim-fuzz"
+version = "0.0.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+# Standalone: built with `cargo +nightly fuzz` (see README.md), not part of
+# the main workspace.
+[workspace]
+
+[dependencies]
+libfuzzer-sys = "0.4"
+prost = { version = "0.14", default-features = false, features = ["std", "derive"] }
+serde_json = "1"
+tokio = { version = "1", default-features = false, features = ["rt", "net", "io-util", "time", "macros"] }
+ttrpc-lite = { path = "../crates/ttrpc-lite", features = ["fuzzing"] }
+shim-protos = { path = "../crates/shim-protos" }
+oci-rewrite = { path = "../crates/oci-rewrite", features = ["fuzzing"] }
+rootfs-mount = { path = "../crates/rootfs-mount", features = ["fuzzing"] }
+teardown = { path = "../crates/teardown", features = ["fuzzing"] }
+
+[[bin]]
+name = "ttrpc_server"
+path = "fuzz_targets/ttrpc_server.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "oci_spec"
+path = "fuzz_targets/oci_spec.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "mountinfo"
+path = "fuzz_targets/mountinfo.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuse_minors"
+path = "fuzz_targets/fuse_minors.rs"
+test = false
+doc = false
+bench = false

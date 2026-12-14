@@ -1,0 +1,6 @@
+# The toolchain for local builds and CI. Pinned so a new clippy release
+# cannot break CI on its own; bump it deliberately.
+[toolchain]
+channel = "1.100.1"
+components = ["rustfmt", "clippy"]
+profile = "minimal"

@@ -1,0 +1,99 @@
+name: Benchmark
+
+# Go shim vs this commit's Rust shim (rust), on one runner per containerd
+# version, interleaved. Run by hand (gh workflow run bench.yml -f rounds=50)
+# or push the commit to the bench-run branch. To measure a change, also
+# give -f base=<git ref>: that build runs as rust-base, and summary.md then
+# compares rust with it too.
+on:
+  push:
+    branches: [bench-run]
+  workflow_dispatch:
+    inputs:
+      rounds:
+        description: Timing rounds
+        default: "50"
+      mem_rounds:
+        description: Memory rounds
+        default: "5"
+      pods:
+        description: Pods per memory round
+        default: "10"
+      base:
+        description: Git ref of a Rust shim to compare against (rust-base); empty for none
+        default: ""
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  bench:
+    name: Benchmark (containerd ${{ matrix.containerd }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        containerd: ["2.0.14", "2.1.9", "2.4.2"]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - name: Build the shim
+        run: cargo build --release --locked -p containerd-shim-runsc-v2
+      - name: Build the base shim
+        env:
+          BASE: ${{ inputs.base }}
+        run: |
+          if [ -z "$BASE" ]; then
+            echo "SHIMS=go,rust" >>"$GITHUB_ENV"
+            exit 0
+          fi
+          echo "SHIMS=go,rust-base,rust" >>"$GITHUB_ENV"
+          ref="origin/$BASE"
+          git rev-parse --verify -q "$ref" >/dev/null || ref="$BASE"
+          echo "rust-base: $BASE = $(git rev-parse "$ref")"
+          git worktree add --detach "$RUNNER_TEMP/base" "$ref"
+          cargo build --release --locked -p containerd-shim-runsc-v2 \
+            --manifest-path "$RUNNER_TEMP/base/Cargo.toml" --target-dir "$RUNNER_TEMP/base-target"
+          mkdir -p target/base
+          cp "$RUNNER_TEMP/base-target/release/containerd-shim-runsc-v2" target/base/
+      - name: Cache test dependencies
+        uses: actions/cache@v4
+        with:
+          path: ~/shim-test-deps
+          key: shim-test-deps-${{ hashFiles('tools/fetch-test-deps.sh') }}
+      - name: Fetch test dependencies
+        run: tools/fetch-test-deps.sh ~/shim-test-deps
+      - name: Install test dependencies
+        run: sudo tools/install-test-deps.sh ~/shim-test-deps
+      # Every stage once, so a script error shows in minutes, not an hour.
+      - name: Smoke run
+        run: |
+          sudo tests/bench/bench.sh --shims "$SHIMS" --rounds 1 --pods 2 --mem-rounds 1 \
+            --containerd ${{ matrix.containerd }}
+          sudo rm -rf test-results
+      - name: Benchmark
+        run: |
+          sudo tests/bench/bench.sh --shims "$SHIMS" --rounds ${{ inputs.rounds || '50' }} \
+            --pods ${{ inputs.pods || '10' }} --mem-rounds ${{ inputs.mem_rounds || '5' }} \
+            --containerd ${{ matrix.containerd }}
+      - name: Summary
+        if: always()
+        run: |
+          f=$(ls -d test-results/bench-*/ 2>/dev/null | tail -1)
+          [ -n "$f" ] && { cat "$f/env.txt"; echo; cat "$f/summary.md"; } >>"$GITHUB_STEP_SUMMARY" || true
+      - name: Pack results
+        if: always()
+        run: sudo tar -czf "$RUNNER_TEMP/bench-results.tgz" test-results 2>/dev/null || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: bench-containerd-${{ matrix.containerd }}
+          path: ${{ runner.temp }}/bench-results.tgz
+          if-no-files-found: ignore

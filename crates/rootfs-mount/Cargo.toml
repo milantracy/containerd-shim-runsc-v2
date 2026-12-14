@@ -1,0 +1,15 @@
+[package]
+name = "rootfs-mount"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "Rootfs mounting for the runsc shim (port of containerd core/mount, Linux)"
+
+[features]
+# Entry points for the fuzz targets in fuzz/; not for other use.
+fuzzing = []
+
+[dependencies]
+rustix = { workspace = true, features = ["fs", "mount", "param", "process", "system", "thread"] }
+libc.workspace = true

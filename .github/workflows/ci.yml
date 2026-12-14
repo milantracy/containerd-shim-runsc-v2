@@ -1,0 +1,155 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  unit:
+    name: Unit tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      # Installs the toolchain pinned in rust-toolchain.toml.
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - name: rustfmt
+        run: cargo fmt --all --check
+      - name: clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Build
+        run: cargo build --workspace --all-targets --locked
+      - name: Test
+        run: cargo test --workspace --locked
+      # The mount and teardown tests skip their root-only cases unless run as
+      # root. Build as the runner user and run only the test binaries as
+      # root, so no root-owned files end up in target/ or ~/.cargo.
+      - name: Test as root (rootfs-mount, teardown)
+        run: |
+          set -euo pipefail
+          cargo test --locked -p rootfs-mount -p teardown --no-run --message-format=json \
+            | jq -r 'select(.profile.test == true) | .executable // empty' >"$RUNNER_TEMP/root-tests"
+          [ -s "$RUNNER_TEMP/root-tests" ]
+          while read -r t; do
+            echo "== $t"
+            sudo "$t"
+          done <"$RUNNER_TEMP/root-tests"
+
+  integration:
+    name: Integration (containerd ${{ matrix.containerd }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        containerd: ["2.0.14", "2.1.9", "2.4.2"]
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - name: Build the shim
+        run: cargo build --release --locked -p containerd-shim-runsc-v2
+      - name: Cache test dependencies
+        uses: actions/cache@v4
+        with:
+          path: ~/shim-test-deps
+          key: shim-test-deps-${{ hashFiles('tools/fetch-test-deps.sh') }}
+      - name: Fetch test dependencies
+        run: tools/fetch-test-deps.sh ~/shim-test-deps
+      - name: Install test dependencies
+        run: sudo tools/install-test-deps.sh ~/shim-test-deps
+      - name: Run the integration suite
+        run: sudo tests/integration/run.sh --shim rust --containerd ${{ matrix.containerd }} --debug
+      # Packed, because runsc names some log directories "<unknown>" and
+      # artifact paths may not contain "<".
+      - name: Pack results
+        if: always()
+        run: tar -czf "$RUNNER_TEMP/test-results.tgz" test-results 2>/dev/null || true
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: integration-containerd-${{ matrix.containerd }}
+          path: ${{ runner.temp }}/test-results.tgz
+          if-no-files-found: ignore
+
+  kubernetes:
+    name: Kubernetes (k3s)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - name: Build the shim
+        run: cargo build --release --locked -p containerd-shim-runsc-v2
+      - name: Cache test dependencies
+        uses: actions/cache@v4
+        with:
+          path: ~/shim-test-deps
+          key: shim-test-deps-${{ hashFiles('tools/fetch-test-deps.sh') }}
+      - name: Fetch test dependencies
+        run: tools/fetch-test-deps.sh ~/shim-test-deps
+      - name: Install test dependencies
+        run: sudo tools/install-test-deps.sh ~/shim-test-deps
+      # The runner is thrown away afterwards, so k3s may change the host.
+      - name: Run the Kubernetes tests
+        run: sudo K8S_TEST_HOST_OK=1 tests/k8s/run.sh
+      - name: Pack results
+        if: always()
+        run: sudo tar -czf "$RUNNER_TEMP/test-results.tgz" test-results 2>/dev/null || true
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: kubernetes
+          path: ${{ runner.temp }}/test-results.tgz
+          if-no-files-found: ignore
+
+  fuzz:
+    name: Fuzz (${{ matrix.target }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [ttrpc_server, oci_spec, mountinfo, fuse_minors]
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install nightly --profile minimal
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: fuzz
+      - run: cargo +nightly install cargo-fuzz --locked
+      # The corpus grows across runs; seeds/ is the starting point.
+      - uses: actions/cache@v4
+        with:
+          path: fuzz/corpus/${{ matrix.target }}
+          key: fuzz-corpus-${{ matrix.target }}-${{ github.run_id }}
+          restore-keys: fuzz-corpus-${{ matrix.target }}-
+      - name: Fuzz for 4 minutes
+        working-directory: fuzz
+        run: |
+          mkdir -p corpus/${{ matrix.target }}
+          cp -n seeds/${{ matrix.target }}/* corpus/${{ matrix.target }}/
+          cargo +nightly fuzz run ${{ matrix.target }} corpus/${{ matrix.target }} -- \
+            -max_total_time=240 -rss_limit_mb=2048 -timeout=10
+      - name: Upload crash inputs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-artifacts-${{ matrix.target }}
+          path: fuzz/artifacts
+          if-no-files-found: ignore

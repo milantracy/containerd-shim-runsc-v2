@@ -1,0 +1,6 @@
+/target
+/test-results
+fuzz/target/
+fuzz/corpus/
+fuzz/artifacts/
+fuzz/coverage/
