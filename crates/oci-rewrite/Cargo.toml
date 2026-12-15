@@ -1,0 +1,16 @@
+[package]
+name = "oci-rewrite"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "OCI spec reading and rewriting for the runsc shim (port of gVisor pkg/shim/v1/utils)"
+
+[features]
+# Entry points for the fuzz targets in fuzz/; not for other use.
+fuzzing = []
+
+[dependencies]
+serde_json = { workspace = true, features = ["preserve_order"] }
+rustix = { workspace = true, features = ["fs"] }
+libc.workspace = true

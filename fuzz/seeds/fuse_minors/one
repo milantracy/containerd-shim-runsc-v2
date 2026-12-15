@@ -1,0 +1,2 @@
+/var/lib/kubelet/pods/u/volumes/x y
+36 35 0:45 / /var/lib/kubelet/pods/u/volumes/x\040y rw,nosuid - fuse.gcsfuse gcs rw
