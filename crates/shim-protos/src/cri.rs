@@ -142,19 +142,6 @@ pub struct LinuxContainerResources {
     pub memory_swap_limit_in_bytes: i64,
 }
 
-/// `containerd.runtime.sandbox.v1.StartSandboxResponse` as containerd after
-/// v2.1 defines it, with the sandbox's runtime spec in field 3. The
-/// vendored v1.10.0 proto lacks the field; older containerd skips it.
-#[derive(Clone, PartialEq, prost::Message)]
-pub struct StartSandboxResponse {
-    #[prost(uint32, tag = "1")]
-    pub pid: u32,
-    #[prost(message, optional, tag = "2")]
-    pub created_at: Option<prost_types::Timestamp>,
-    #[prost(message, optional, tag = "3")]
-    pub spec: Option<prost_types::Any>,
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

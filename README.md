@@ -75,6 +75,8 @@ In containerd's `config.toml` (version 3; a version 2 config uses the
 # Pods with a pause container (works on containerd 2.0+).
 [plugins.'io.containerd.cri.v1.runtime'.containerd.runtimes.runsc]
   runtime_type = "io.containerd.runsc.v2"
+  # Lets dev.gvisor.* pod annotations reach the sandbox.
+  pod_annotations = ["dev.gvisor.*"]
 [plugins.'io.containerd.cri.v1.runtime'.containerd.runtimes.runsc.options]
   TypeUrl = "io.containerd.runsc.v1.options"
   ConfigPath = "/etc/containerd/runsc.toml"
@@ -83,6 +85,9 @@ In containerd's `config.toml` (version 3; a version 2 config uses the
 [plugins.'io.containerd.cri.v1.runtime'.containerd.runtimes.runsc-shim]
   runtime_type = "io.containerd.runsc.v2"
   sandboxer = "shim"
+  # Needed from containerd 2.5; before that, this handler passes
+  # dev.gvisor.* pod annotations without it.
+  pod_annotations = ["dev.gvisor.*"]
 [plugins.'io.containerd.cri.v1.runtime'.containerd.runtimes.runsc-shim.options]
   TypeUrl = "io.containerd.runsc.v1.options"
   ConfigPath = "/etc/containerd/runsc.toml"

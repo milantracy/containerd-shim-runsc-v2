@@ -80,6 +80,25 @@ impl ::prost::Name for ActivationInfo {
         "/containerd.types.ActivationInfo".into()
     }
 }
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct Metric {
+    #[prost(message, optional, tag = "1")]
+    pub timestamp: ::core::option::Option<::prost_types::Timestamp>,
+    #[prost(string, tag = "2")]
+    pub id: ::prost::alloc::string::String,
+    #[prost(message, optional, tag = "3")]
+    pub data: ::core::option::Option<::prost_types::Any>,
+}
+impl ::prost::Name for Metric {
+    const NAME: &'static str = "Metric";
+    const PACKAGE: &'static str = "containerd.types";
+    fn full_name() -> ::prost::alloc::string::String {
+        "containerd.types.Metric".into()
+    }
+    fn type_url() -> ::prost::alloc::string::String {
+        "/containerd.types.Metric".into()
+    }
+}
 /// Platform follows the structure of the OCI platform specification, from
 /// descriptors.
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
@@ -103,23 +122,409 @@ impl ::prost::Name for Platform {
         "/containerd.types.Platform".into()
     }
 }
-#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
-pub struct Metric {
-    #[prost(message, optional, tag = "1")]
-    pub timestamp: ::core::option::Option<::prost_types::Timestamp>,
-    #[prost(string, tag = "2")]
-    pub id: ::prost::alloc::string::String,
+/// Sandbox represents a sandbox metadata object that keeps all info required by controller to
+/// work with a particular instance.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct Sandbox {
+    /// SandboxID is a unique instance identifier within namespace
+    #[prost(string, tag = "1")]
+    pub sandbox_id: ::prost::alloc::string::String,
+    /// Runtime specifies which runtime to use for executing this container.
+    #[prost(message, optional, tag = "2")]
+    pub runtime: ::core::option::Option<sandbox::Runtime>,
+    /// Spec is sandbox configuration (kin of OCI runtime spec), spec's data will be written to a config.json file in the
+    /// bundle directory (similary to OCI spec).
+    ///
+    /// Deprecated: use `config` instead.
+    #[deprecated]
     #[prost(message, optional, tag = "3")]
-    pub data: ::core::option::Option<::prost_types::Any>,
+    pub spec: ::core::option::Option<::prost_types::Any>,
+    /// Labels provides an area to include arbitrary data on containers.
+    #[prost(map = "string, string", tag = "4")]
+    pub labels: ::std::collections::HashMap<
+        ::prost::alloc::string::String,
+        ::prost::alloc::string::String,
+    >,
+    /// CreatedAt is the time the container was first created.
+    #[prost(message, optional, tag = "5")]
+    pub created_at: ::core::option::Option<::prost_types::Timestamp>,
+    /// UpdatedAt is the last time the container was mutated.
+    #[prost(message, optional, tag = "6")]
+    pub updated_at: ::core::option::Option<::prost_types::Timestamp>,
+    /// Extensions are client-specified data stored with the sandbox, keyed by a
+    /// unique name. A shim ignores an extension that it does not recognize.
+    #[prost(map = "string, message", tag = "7")]
+    pub extensions: ::std::collections::HashMap<
+        ::prost::alloc::string::String,
+        ::prost_types::Any,
+    >,
+    /// Config specifies the requested sandbox configuration.
+    #[prost(message, optional, tag = "8")]
+    pub config: ::core::option::Option<SandboxConfig>,
+    /// Sandboxer is the name of the sandbox controller who manages the sandbox.
+    #[prost(string, tag = "10")]
+    pub sandboxer: ::prost::alloc::string::String,
 }
-impl ::prost::Name for Metric {
-    const NAME: &'static str = "Metric";
+/// Nested message and enum types in `Sandbox`.
+pub mod sandbox {
+    #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+    pub struct Runtime {
+        /// Name is the name of the runtime.
+        #[prost(string, tag = "1")]
+        pub name: ::prost::alloc::string::String,
+        /// Options specify additional runtime initialization options for the shim (this data will be available in StartShim).
+        /// Typically this data expected to be runtime shim implementation specific.
+        #[prost(message, optional, tag = "2")]
+        pub options: ::core::option::Option<::prost_types::Any>,
+    }
+    impl ::prost::Name for Runtime {
+        const NAME: &'static str = "Runtime";
+        const PACKAGE: &'static str = "containerd.types";
+        fn full_name() -> ::prost::alloc::string::String {
+            "containerd.types.Sandbox.Runtime".into()
+        }
+        fn type_url() -> ::prost::alloc::string::String {
+            "/containerd.types.Sandbox.Runtime".into()
+        }
+    }
+}
+impl ::prost::Name for Sandbox {
+    const NAME: &'static str = "Sandbox";
     const PACKAGE: &'static str = "containerd.types";
     fn full_name() -> ::prost::alloc::string::String {
-        "containerd.types.Metric".into()
+        "containerd.types.Sandbox".into()
     }
     fn type_url() -> ::prost::alloc::string::String {
-        "/containerd.types.Metric".into()
+        "/containerd.types.Sandbox".into()
+    }
+}
+/// SandboxConfig describes the requested sandbox. Its fields apply to every
+/// kind of runtime. A runtime uses its default for an unset field. Options
+/// that apply to only one kind of runtime are carried in Sandbox.extensions.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct SandboxConfig {
+    /// Hostname configures the sandbox's hostname.
+    #[prost(string, tag = "1")]
+    pub hostname: ::prost::alloc::string::String,
+    /// DNS configures the resolver of the sandbox. An empty DNS message requests
+    /// an empty resolver configuration.
+    #[prost(message, optional, tag = "2")]
+    pub dns: ::core::option::Option<sandbox_config::Dns>,
+    /// Resources are the aggregate resource limits of the workload in the
+    /// sandbox.
+    #[prost(message, optional, tag = "3")]
+    pub resources: ::core::option::Option<sandbox_config::Resources>,
+    /// NetnsPath is the path to the network namespace of the sandbox.
+    #[prost(string, tag = "4")]
+    pub netns_path: ::prost::alloc::string::String,
+    /// Linux is the configuration applicable on Linux only.
+    #[prost(message, optional, tag = "5")]
+    pub linux: ::core::option::Option<LinuxSandboxConfig>,
+}
+/// Nested message and enum types in `SandboxConfig`.
+pub mod sandbox_config {
+    #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+    pub struct Dns {
+        /// Servers is the list of DNS servers.
+        #[prost(string, repeated, tag = "1")]
+        pub servers: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+        /// Searches is the list of DNS search domains.
+        #[prost(string, repeated, tag = "2")]
+        pub searches: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+        /// Options is the list of DNS options.
+        #[prost(string, repeated, tag = "3")]
+        pub options: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+    }
+    impl ::prost::Name for Dns {
+        const NAME: &'static str = "DNS";
+        const PACKAGE: &'static str = "containerd.types";
+        fn full_name() -> ::prost::alloc::string::String {
+            "containerd.types.SandboxConfig.DNS".into()
+        }
+        fn type_url() -> ::prost::alloc::string::String {
+            "/containerd.types.SandboxConfig.DNS".into()
+        }
+    }
+    #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+    pub struct Resources {
+        /// CPULimitMillis is the CPU limit (in thousandths of a CPU).
+        #[prost(uint64, optional, tag = "1")]
+        pub cpu_limit_millis: ::core::option::Option<u64>,
+        /// MemoryLimitBytes is the memory limit (in bytes).
+        #[prost(uint64, optional, tag = "2")]
+        pub memory_limit_bytes: ::core::option::Option<u64>,
+        /// CPUShares is the relative weight (ratio) vs. other cgroups with CPU
+        /// shares.
+        #[prost(uint64, optional, tag = "3")]
+        pub cpu_shares: ::core::option::Option<u64>,
+    }
+    impl ::prost::Name for Resources {
+        const NAME: &'static str = "Resources";
+        const PACKAGE: &'static str = "containerd.types";
+        fn full_name() -> ::prost::alloc::string::String {
+            "containerd.types.SandboxConfig.Resources".into()
+        }
+        fn type_url() -> ::prost::alloc::string::String {
+            "/containerd.types.SandboxConfig.Resources".into()
+        }
+    }
+}
+impl ::prost::Name for SandboxConfig {
+    const NAME: &'static str = "SandboxConfig";
+    const PACKAGE: &'static str = "containerd.types";
+    fn full_name() -> ::prost::alloc::string::String {
+        "containerd.types.SandboxConfig".into()
+    }
+    fn type_url() -> ::prost::alloc::string::String {
+        "/containerd.types.SandboxConfig".into()
+    }
+}
+/// LinuxSandboxConfig is the Linux-specific part of SandboxConfig.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct LinuxSandboxConfig {
+    /// HostCgroupParent specifies the path to the host cgroup that is the
+    /// parent of the cgroups of the sandbox.
+    #[prost(string, tag = "1")]
+    pub host_cgroup_parent: ::prost::alloc::string::String,
+    /// SELinuxProcessLabel specifies the SELinux context that the sandbox
+    /// process is run as.
+    #[prost(string, tag = "2")]
+    pub selinux_process_label: ::prost::alloc::string::String,
+    /// SELinuxMountLabel specifies the SELinux context for the mounts in the
+    /// sandbox.
+    #[prost(string, tag = "3")]
+    pub selinux_mount_label: ::prost::alloc::string::String,
+    /// Namespaces specifies the scope of each namespace type for the containers
+    /// of the sandbox. The runtime uses its default for an unlisted type. A
+    /// "network" entry does not carry a path. The path of the network namespace
+    /// is SandboxConfig.netns_path.
+    #[prost(message, repeated, tag = "4")]
+    pub namespaces: ::prost::alloc::vec::Vec<LinuxNamespace>,
+    /// UIDMappings specifies user mappings for supporting user namespaces.
+    #[prost(message, repeated, tag = "6")]
+    pub uid_mappings: ::prost::alloc::vec::Vec<linux_sandbox_config::IdMapping>,
+    /// GIDMappings specifies group mappings for supporting user namespaces.
+    #[prost(message, repeated, tag = "7")]
+    pub gid_mappings: ::prost::alloc::vec::Vec<linux_sandbox_config::IdMapping>,
+    /// DevShmSizeBytes is the size of /dev/shm (in bytes). /dev/shm follows the
+    /// scope of the "ipc" namespace.
+    #[prost(uint64, optional, tag = "5")]
+    pub dev_shm_size_bytes: ::core::option::Option<u64>,
+}
+/// Nested message and enum types in `LinuxSandboxConfig`.
+pub mod linux_sandbox_config {
+    /// IDMapping specifies UID/GID mappings.
+    #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+    pub struct IdMapping {
+        /// ContainerID is the starting UID/GID in the user namespace.
+        #[prost(uint32, tag = "1")]
+        pub container_id: u32,
+        /// HostID is the starting UID/GID on the host to be mapped to
+        /// container_id.
+        #[prost(uint32, tag = "2")]
+        pub host_id: u32,
+        /// Size is the number of IDs to be mapped.
+        #[prost(uint32, tag = "3")]
+        pub size: u32,
+    }
+    impl ::prost::Name for IdMapping {
+        const NAME: &'static str = "IDMapping";
+        const PACKAGE: &'static str = "containerd.types";
+        fn full_name() -> ::prost::alloc::string::String {
+            "containerd.types.LinuxSandboxConfig.IDMapping".into()
+        }
+        fn type_url() -> ::prost::alloc::string::String {
+            "/containerd.types.LinuxSandboxConfig.IDMapping".into()
+        }
+    }
+}
+impl ::prost::Name for LinuxSandboxConfig {
+    const NAME: &'static str = "LinuxSandboxConfig";
+    const PACKAGE: &'static str = "containerd.types";
+    fn full_name() -> ::prost::alloc::string::String {
+        "containerd.types.LinuxSandboxConfig".into()
+    }
+    fn type_url() -> ::prost::alloc::string::String {
+        "/containerd.types.LinuxSandboxConfig".into()
+    }
+}
+/// LinuxNamespace is the configuration for a Linux namespace of a sandbox. A
+/// type appears at most once in a list.
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct LinuxNamespace {
+    /// Type is the type of namespace, such as "pid" or "ipc".
+    #[prost(string, tag = "1")]
+    pub r#type: ::prost::alloc::string::String,
+    #[prost(enumeration = "linux_namespace::Scope", tag = "2")]
+    pub scope: i32,
+    /// Path is a path to a namespace of the same type. It is used with
+    /// SCOPE_SANDBOX. In SandboxConfig, the sandbox joins the existing namespace
+    /// at Path. The runtime creates a namespace when Path is empty. A "user"
+    /// entry with an empty Path, in a sandbox with SandboxConfig.netns_path set,
+    /// is the user namespace that owns that network namespace. In
+    /// SandboxAttachments, the runtime sets Path for each SCOPE_SANDBOX entry.
+    /// Each container joins that namespace.
+    #[prost(string, tag = "3")]
+    pub path: ::prost::alloc::string::String,
+}
+/// Nested message and enum types in `LinuxNamespace`.
+pub mod linux_namespace {
+    /// Scope specifies which containers of a sandbox share a namespace. A
+    /// runtime rejects an entry with SCOPE_UNSPECIFIED.
+    #[derive(
+        Clone,
+        Copy,
+        Debug,
+        PartialEq,
+        Eq,
+        Hash,
+        PartialOrd,
+        Ord,
+        ::prost::Enumeration
+    )]
+    #[repr(i32)]
+    pub enum Scope {
+        Unspecified = 0,
+        /// SCOPE_SANDBOX shares the namespace among the containers of the sandbox.
+        Sandbox = 1,
+        /// SCOPE_CONTAINER gives each container a namespace of its own.
+        Container = 2,
+        /// SCOPE_NODE uses the namespace of the node.
+        Node = 3,
+    }
+    impl Scope {
+        /// String value of the enum field names used in the ProtoBuf definition.
+        ///
+        /// The values are not transformed in any way and thus are considered stable
+        /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+        pub fn as_str_name(&self) -> &'static str {
+            match self {
+                Self::Unspecified => "SCOPE_UNSPECIFIED",
+                Self::Sandbox => "SCOPE_SANDBOX",
+                Self::Container => "SCOPE_CONTAINER",
+                Self::Node => "SCOPE_NODE",
+            }
+        }
+        /// Creates an enum from field names used in the ProtoBuf definition.
+        pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+            match value {
+                "SCOPE_UNSPECIFIED" => Some(Self::Unspecified),
+                "SCOPE_SANDBOX" => Some(Self::Sandbox),
+                "SCOPE_CONTAINER" => Some(Self::Container),
+                "SCOPE_NODE" => Some(Self::Node),
+                _ => None,
+            }
+        }
+    }
+}
+impl ::prost::Name for LinuxNamespace {
+    const NAME: &'static str = "LinuxNamespace";
+    const PACKAGE: &'static str = "containerd.types";
+    fn full_name() -> ::prost::alloc::string::String {
+        "containerd.types.LinuxNamespace".into()
+    }
+    fn type_url() -> ::prost::alloc::string::String {
+        "/containerd.types.LinuxNamespace".into()
+    }
+}
+/// SandboxAttachments are the sandbox-level mounts and namespaces. A runtime
+/// reports them to the caller, such as CRI, which uses them for each container
+/// of the sandbox. A runtime that supports attachments sets the message even
+/// when it is empty.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct SandboxAttachments {
+    /// Mounts are the runtime-supplied files and directories for each
+    /// container. Each mount has type "bind", an absolute source on the host,
+    /// and a unique absolute target in the container. The runtime leaves the
+    /// mount options empty. The caller sets them. A container's own mount at the
+    /// same target takes precedence.
+    #[prost(message, repeated, tag = "1")]
+    pub mounts: ::prost::alloc::vec::Vec<Mount>,
+    /// LinuxNamespaces specify which namespace of each type a container uses.
+    /// It is empty for a runtime that does not use the namespaces of the host
+    /// kernel.
+    #[prost(message, repeated, tag = "2")]
+    pub linux_namespaces: ::prost::alloc::vec::Vec<LinuxNamespace>,
+}
+impl ::prost::Name for SandboxAttachments {
+    const NAME: &'static str = "SandboxAttachments";
+    const PACKAGE: &'static str = "containerd.types";
+    fn full_name() -> ::prost::alloc::string::String {
+        "containerd.types.SandboxAttachments".into()
+    }
+    fn type_url() -> ::prost::alloc::string::String {
+        "/containerd.types.SandboxAttachments".into()
+    }
+}
+/// RuncSandboxConfig holds the options that apply only to a runtime that uses
+/// the namespaces of the host kernel. It is carried in Sandbox.extensions
+/// under the key "containerd.types.RuncSandboxConfig".
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct RuncSandboxConfig {
+    /// Sysctls are a set of key value pairs that are set for the sandbox on
+    /// start, as resolved by the caller.
+    #[prost(map = "string, string", tag = "1")]
+    pub sysctls: ::std::collections::HashMap<
+        ::prost::alloc::string::String,
+        ::prost::alloc::string::String,
+    >,
+    /// OOMScoreAdj specifies an oom_score_adj for the sandbox process.
+    #[prost(int32, optional, tag = "2")]
+    pub oom_score_adj: ::core::option::Option<i32>,
+}
+impl ::prost::Name for RuncSandboxConfig {
+    const NAME: &'static str = "RuncSandboxConfig";
+    const PACKAGE: &'static str = "containerd.types";
+    fn full_name() -> ::prost::alloc::string::String {
+        "containerd.types.RuncSandboxConfig".into()
+    }
+    fn type_url() -> ::prost::alloc::string::String {
+        "/containerd.types.RuncSandboxConfig".into()
+    }
+}
+/// CheckpointSandboxContainer selects a container to include in a checkpoint.
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct CheckpointSandboxContainer {
+    /// ID is the ID of the container in the sandbox. It selects the container
+    /// to checkpoint. IDs are not kept across checkpoint and restore.
+    #[prost(string, tag = "1")]
+    pub id: ::prost::alloc::string::String,
+    /// Name is the stable name of the container. The checkpoint records it,
+    /// and RestoreSandboxContainer.name must match it on restore.
+    #[prost(string, tag = "2")]
+    pub name: ::prost::alloc::string::String,
+}
+impl ::prost::Name for CheckpointSandboxContainer {
+    const NAME: &'static str = "CheckpointSandboxContainer";
+    const PACKAGE: &'static str = "containerd.types";
+    fn full_name() -> ::prost::alloc::string::String {
+        "containerd.types.CheckpointSandboxContainer".into()
+    }
+    fn type_url() -> ::prost::alloc::string::String {
+        "/containerd.types.CheckpointSandboxContainer".into()
+    }
+}
+/// RestoreSandboxContainer maps a container in a checkpoint to a container
+/// in the restored sandbox.
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct RestoreSandboxContainer {
+    /// ID is the ID of the container in the restored sandbox. It can be
+    /// different from the ID at checkpoint time.
+    #[prost(string, tag = "1")]
+    pub id: ::prost::alloc::string::String,
+    /// Name is the stable name of the container. It must match the name of a
+    /// container in the checkpoint, which is how the container is matched.
+    #[prost(string, tag = "2")]
+    pub name: ::prost::alloc::string::String,
+}
+impl ::prost::Name for RestoreSandboxContainer {
+    const NAME: &'static str = "RestoreSandboxContainer";
+    const PACKAGE: &'static str = "containerd.types";
+    fn full_name() -> ::prost::alloc::string::String {
+        "containerd.types.RestoreSandboxContainer".into()
+    }
+    fn type_url() -> ::prost::alloc::string::String {
+        "/containerd.types.RestoreSandboxContainer".into()
     }
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]

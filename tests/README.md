@@ -31,6 +31,15 @@ This installs the following into `/opt/shim-test`, root-owned:
 The first test run pulls `busybox:1.37.0` and `pause:3.10`, which needs
 network access.
 
+To also test against containerd's `main` branch (what becomes 2.5), build
+it at the pinned commit before installing; it needs Go:
+
+```sh
+tools/build-containerd-main.sh ~/shim-test-deps
+sudo tools/install-test-deps.sh ~/shim-test-deps
+sudo tests/integration/run.sh --shim rust --containerd main
+```
+
 ## Integration suite
 
 ```sh

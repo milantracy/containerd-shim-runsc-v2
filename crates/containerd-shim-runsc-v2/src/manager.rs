@@ -447,12 +447,23 @@ fn running_in_userns() -> bool {
     }
 }
 
-/// Prints the bootstrap version 3 reply.
-fn print_bootstrap(address: &str) -> Result<()> {
-    let s = format!(
-        "{{\"version\":3,\"address\":{},\"protocol\":\"ttrpc\"}}",
+/// `CAPABILITY_SANDBOX_CONFIG` (`bootstrap.v1.Capability`): the shim reads
+/// `CreateSandboxRequest.sandbox` (containerd 2.5+).
+const CAPABILITY_SANDBOX_CONFIG: i32 = 1;
+
+/// The bootstrap version 3 reply, as JSON. containerd 2.4+ decodes the JSON
+/// form into the whole `BootstrapResult`, capabilities included; older
+/// versions read only the first three fields.
+fn bootstrap_reply(address: &str) -> String {
+    format!(
+        "{{\"version\":3,\"address\":{},\"protocol\":\"ttrpc\",\"capabilities\":[{CAPABILITY_SANDBOX_CONFIG}]}}",
         crate::log::go_json_string(address)
-    );
+    )
+}
+
+/// Prints the bootstrap reply.
+fn print_bootstrap(address: &str) -> Result<()> {
+    let s = bootstrap_reply(address);
     std::io::stdout()
         .lock()
         .write_all(s.as_bytes())
@@ -519,6 +530,16 @@ async fn stop(flags: &Flags) -> Result<shim_protos::task::DeleteResponse> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bootstrap_reply_is_json_with_the_capability() {
+        let r = bootstrap_reply("unix:///run/containerd/s/ab\"c");
+        let v: serde_json::Value = serde_json::from_str(&r).unwrap();
+        assert_eq!(v["version"], 3);
+        assert_eq!(v["address"], "unix:///run/containerd/s/ab\"c");
+        assert_eq!(v["protocol"], "ttrpc");
+        assert_eq!(v["capabilities"], serde_json::json!([1]));
+    }
 
     #[test]
     fn clean_and_address() {

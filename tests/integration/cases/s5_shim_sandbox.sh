@@ -22,7 +22,7 @@ go_unsupported() {
 	# runc options (client WithTaskAPIEndpoint; fixed in containerd
 	# b88ab5af4, v2.4.0), so no runsc container can start in such a pod.
 	local mm="${CTRD_VERSION%.*}"
-	if [ "${mm%%.*}" -eq 2 ] && [ "${mm#*.}" -lt 4 ]; then
+	if [ "$CTRD_VERSION" != main ] && [ "${mm%%.*}" -eq 2 ] && [ "${mm#*.}" -lt 4 ]; then
 		skip "shim mode needs containerd 2.4+ (have $CTRD_VERSION)"
 	fi
 	if [ "$(basename "$SHIM_PATH")" = containerd-shim-runsc-v1-go ]; then
@@ -60,6 +60,38 @@ t_sb_pod_files() {
 	assert_eq "$(crictl exec "$c" cat /etc/hosts)" "$(cat /etc/hosts)" "/etc/hosts"
 	assert_contains "$(crictl exec "$c" cat /etc/resolv.conf)" nameserver "resolv.conf"
 	assert_contains "$(crictl exec "$c" cat /proc/mounts)" " /dev/shm " "/dev/shm mount"
+	crictl stopp "$pod" >/dev/null; crictl rmp "$pod" >/dev/null
+}
+
+# containerd 2.5+ (here: main) sends the pod configuration as sandbox.config
+# and takes the pod files from the attachments StartSandbox returns; older
+# versions send the CRI config in options.
+t_sb_config_source() {
+	pod_json sb-src | jq '.annotations = {"io.kubernetes.cri.shimtest": "yes", "example.com/unlisted": "no"}' >"$TDIR/pod-sb-src.json"
+	go_unsupported sb-src
+	local pod c spec want=options
+	[ "$CTRD_VERSION" = main ] && want=sandbox.config
+	pod="$(crictl runp --runtime runsc-shim "$TDIR/pod-sb-src.json")"
+	assert_eq "$(crictl inspectp "$pod" | jq -r .info.configSource)" "$want" "config source"
+	spec="$(crictl inspectp "$pod" | jq .info.runtimeSpec)"
+	assert_eq "$(echo "$spec" | jq -r '.annotations["io.kubernetes.cri.sandbox-uid"]')" uid-sb-src "sandbox uid annotation"
+	# The pod annotation that the handler's pod_annotations lists (lib.sh)
+	# arrives, the other does not; nor does the shim's id get replaced.
+	assert_eq "$(echo "$spec" | jq -r '.annotations["io.kubernetes.cri.shimtest"]')" yes "listed pod annotation"
+	assert_eq "$(echo "$spec" | jq -r '.annotations["example.com/unlisted"]')" null "unlisted pod annotation"
+	assert_eq "$(echo "$spec" | jq -r '.annotations["io.kubernetes.cri.sandbox-id"]')" "$pod" "sandbox id annotation"
+	# CRI's sysctl defaults: the shim's own before 2.5, then containerd's
+	# from the RuncSandboxConfig extension.
+	assert_eq "$(echo "$spec" | jq -r '.linux.sysctl["net.ipv4.ip_unprivileged_port_start"]')" 0 "sysctl default"
+	c="$(run_ctr "$pod" sb-src c1 '["sleep", "100000"]')"
+	wait_for 30 is_cri_state "$c" CONTAINER_RUNNING
+	assert_eq "$(crictl exec "$c" cat /etc/hostname)" sb-src "/etc/hostname"
+	assert_eq "$(crictl exec "$c" cat /etc/hosts)" "$(cat /etc/hosts)" "/etc/hosts"
+	assert_eq "$(crictl exec "$c" grep -c " /dev/shm " /proc/mounts)" 1 "one /dev/shm mount"
+	# On 2.5 CRI itself mounts the pod files, from the attachments.
+	if [ "$CTRD_VERSION" = main ]; then
+		assert_contains "$(crictl inspect "$c" | jq -r '.info.runtimeSpec.mounts[] | select(.destination == "/etc/hostname") | .source')" /pod/hostname "CRI mounts the attachments"
+	fi
 	crictl stopp "$pod" >/dev/null; crictl rmp "$pod" >/dev/null
 }
 
