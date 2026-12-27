@@ -34,6 +34,8 @@ use serde_json::{Map, Value, json};
 use shim_protos::cri::{self, NamespaceMode, PodSandboxConfig};
 use shim_protos::sandbox as sb;
 use shim_protos::task as api;
+use shim_protos::types as ctypes;
+use shim_protos::types::linux_namespace::Scope;
 use tokio::sync::watch;
 
 use crate::ctx::{Cause, Ctx};
@@ -58,8 +60,227 @@ const ETC_HOSTS: &str = "/etc/hosts";
 const RESOLV_CONF: &str = "/etc/resolv.conf";
 const DEV_SHM: &str = "/dev/shm";
 
-/// The pod annotation prefixes passed into the sandbox spec (DESIGN §12.2).
+/// The pod annotation prefixes passed into the sandbox spec when containerd
+/// sends no filtered annotations (before 2.5; DESIGN §12.5).
 const PASSTHROUGH_PREFIXES: [&str; 2] = ["dev.gvisor.", "io.kubernetes.cri."];
+/// The key of a `RuncSandboxConfig` in `Sandbox.extensions`.
+const RUNC_SANDBOX_CONFIG_KEY: &str = "containerd.types.RuncSandboxConfig";
+
+/// A resolver configuration (`DNSConfig`, `SandboxConfig.DNS`).
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Dns {
+    servers: Vec<String>,
+    searches: Vec<String>,
+    options: Vec<String>,
+}
+
+/// The pod configuration a sandbox is built from, in whichever form
+/// containerd sent it (DESIGN §12.5).
+#[derive(Clone, Debug, Default, PartialEq)]
+struct PodConfig {
+    hostname: String,
+    /// `None`: the node's `/etc/resolv.conf` is copied.
+    dns: Option<Dns>,
+    netns_path: String,
+    cgroup_parent: String,
+    host_network: bool,
+    host_uts: bool,
+    host_pid: bool,
+    host_ipc: bool,
+    sysctls: BTreeMap<String, String>,
+    /// Every annotation of the sandbox spec.
+    annotations: BTreeMap<String, String>,
+    shm_size: u64,
+}
+
+impl PodConfig {
+    /// From the CRI `PodSandboxConfig` in `CreateSandboxRequest.options`,
+    /// which is all containerd sends before 2.5. The shim then resolves
+    /// what CRI does not: the sysctl defaults and the annotations.
+    fn from_cri(id: &str, c: &PodSandboxConfig, netns_path: &str) -> PodConfig {
+        let linux = c.linux.clone().unwrap_or_default();
+        let host_network = ns_mode(c, |n| n.network) == NamespaceMode::Node;
+        let mut sysctls: BTreeMap<String, String> = linux.sysctls.into_iter().collect();
+        if !host_network {
+            // containerd's defaults: enable_unprivileged_ports and
+            // enable_unprivileged_icmp are on.
+            sysctls
+                .entry("net.ipv4.ip_unprivileged_port_start".into())
+                .or_insert_with(|| "0".into());
+            sysctls
+                .entry("net.ipv4.ping_group_range".into())
+                .or_insert_with(|| "0 2147483647".into());
+        }
+        let mut annotations: BTreeMap<String, String> = c
+            .annotations
+            .iter()
+            .filter(|(k, _)| PASSTHROUGH_PREFIXES.iter().any(|p| k.starts_with(p)))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        if let Some(res) = &linux.resources {
+            for (k, v) in [
+                ("io.kubernetes.cri.sandbox-cpu-period", res.cpu_period),
+                ("io.kubernetes.cri.sandbox-cpu-quota", res.cpu_quota),
+                ("io.kubernetes.cri.sandbox-cpu-shares", res.cpu_shares),
+                (
+                    "io.kubernetes.cri.sandbox-memory",
+                    res.memory_limit_in_bytes,
+                ),
+            ] {
+                annotations.insert(k.into(), v.to_string());
+            }
+        }
+        let md = c.metadata.clone().unwrap_or_default();
+        for (k, v) in [
+            (oci_rewrite::CONTAINERD_SANDBOX_ID_ANNOTATION, id),
+            ("io.kubernetes.cri.sandbox-namespace", md.namespace.as_str()),
+            (oci_rewrite::SANDBOX_UID_ANNOTATION, md.uid.as_str()),
+            ("io.kubernetes.cri.sandbox-name", md.name.as_str()),
+            (
+                oci_rewrite::SANDBOX_LOG_DIR_ANNOTATION,
+                c.log_directory.as_str(),
+            ),
+            ("io.kubernetes.cri.podsandbox.image-name", ""),
+            (
+                oci_rewrite::CONTAINER_TYPE_ANNOTATION,
+                oci_rewrite::CONTAINER_TYPE_SANDBOX,
+            ),
+        ] {
+            annotations.insert(k.to_string(), v.to_string());
+        }
+        PodConfig {
+            hostname: c.hostname.clone(),
+            dns: c.dns_config.as_ref().map(|d| Dns {
+                servers: d.servers.clone(),
+                searches: d.searches.clone(),
+                options: d.options.clone(),
+            }),
+            netns_path: netns_path.to_string(),
+            cgroup_parent: linux.cgroup_parent,
+            host_network,
+            host_uts: host_network,
+            host_pid: ns_mode(c, |n| n.pid) == NamespaceMode::Node,
+            host_ipc: ns_mode(c, |n| n.ipc) == NamespaceMode::Node,
+            sysctls,
+            annotations,
+            shm_size: DEFAULT_SHM_SIZE,
+        }
+    }
+
+    /// The pod configuration of a `CreateSandbox` request and the name of
+    /// the field it came from: `sandbox.config` when there is one
+    /// (containerd 2.5+ also sends the deprecated fields), else `options`.
+    fn from_request(id: &str, r: &sb::CreateSandboxRequest) -> Result<(PodConfig, &'static str)> {
+        #[allow(deprecated)] // containerd before 2.5 sends only these two.
+        let (options, netns_path) = (&r.options, &r.netns_path);
+        let sandbox = r
+            .sandbox
+            .as_ref()
+            .and_then(|s| s.config.as_ref().map(|c| (s, c)));
+        let config_source = if sandbox.is_some() {
+            "sandbox.config"
+        } else {
+            "options"
+        };
+        let config = match (sandbox, options) {
+            (Some((s, c)), _) => PodConfig::from_sandbox(id, s, c, &r.annotations)?,
+            (None, None) => PodConfig::from_cri(id, &PodSandboxConfig::default(), netns_path),
+            (None, Some(any)) if shim_protos::is_type::<PodSandboxConfig>(any) => {
+                let c = PodSandboxConfig::decode(any.value.as_slice()).map_err(|e| {
+                    ShimError::new(Kind::InvalidArgument, e.to_string())
+                        .wrap("unmarshal sandbox config")
+                })?;
+                PodConfig::from_cri(id, &c, netns_path)
+            }
+            (None, Some(any)) => {
+                return Err(ShimError::new(
+                    Kind::InvalidArgument,
+                    format!(
+                        "unexpected sandbox options type {}",
+                        crate::log::go_quote(&any.type_url)
+                    ),
+                ));
+            }
+        };
+        Ok((config, config_source))
+    }
+
+    /// From `CreateSandboxRequest.sandbox` and `.annotations` (containerd
+    /// 2.5+), which CRI has resolved: the annotations are already filtered
+    /// by the runtime's `pod_annotations`, and the sysctls carry CRI's
+    /// defaults.
+    fn from_sandbox(
+        id: &str,
+        sandbox: &ctypes::Sandbox,
+        config: &ctypes::SandboxConfig,
+        annotations: &std::collections::HashMap<String, String>,
+    ) -> Result<PodConfig> {
+        let linux = config.linux.clone().unwrap_or_default();
+        let mut pc = PodConfig {
+            hostname: config.hostname.clone(),
+            dns: config.dns.as_ref().map(|d| Dns {
+                servers: d.servers.clone(),
+                searches: d.searches.clone(),
+                options: d.options.clone(),
+            }),
+            netns_path: config.netns_path.clone(),
+            cgroup_parent: linux.host_cgroup_parent.clone(),
+            // Zero is "not set", not a tmpfs without a limit.
+            shm_size: linux
+                .dev_shm_size_bytes
+                .filter(|&n| n > 0)
+                .unwrap_or(DEFAULT_SHM_SIZE),
+            annotations: annotations
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
+            ..Default::default()
+        };
+        for ns in &linux.namespaces {
+            let node = match Scope::try_from(ns.scope) {
+                Ok(Scope::Node) => true,
+                Ok(Scope::Sandbox | Scope::Container) => false,
+                Ok(Scope::Unspecified) | Err(_) => {
+                    return Err(ShimError::new(
+                        Kind::InvalidArgument,
+                        format!(
+                            "sandbox namespace {} has no valid scope",
+                            crate::log::go_quote(&ns.r#type)
+                        ),
+                    ));
+                }
+            };
+            match ns.r#type.as_str() {
+                "network" => pc.host_network = node,
+                "uts" => pc.host_uts = node,
+                "pid" => pc.host_pid = node,
+                "ipc" => pc.host_ipc = node,
+                // A pod user namespace is not applied (nor was it before
+                // 2.5); say so.
+                "user" if !node => warn!("Sandbox {id}: the pod user namespace is not applied"),
+                _ => {}
+            }
+        }
+        if let Some(any) = sandbox.extensions.get(RUNC_SANDBOX_CONFIG_KEY) {
+            let rc = ctypes::RuncSandboxConfig::decode(any.value.as_slice()).map_err(|e| {
+                ShimError::new(Kind::InvalidArgument, e.to_string())
+                    .wrap("unmarshal runc sandbox config")
+            })?;
+            pc.sysctls = rc.sysctls.into_iter().collect();
+        }
+        // Other clients than CRI may not set these two; the shim's own
+        // handling of the sandbox depends on them.
+        pc.annotations.insert(
+            oci_rewrite::CONTAINERD_SANDBOX_ID_ANNOTATION.into(),
+            id.into(),
+        );
+        pc.annotations.insert(
+            oci_rewrite::CONTAINER_TYPE_ANNOTATION.into(),
+            oci_rewrite::CONTAINER_TYPE_SANDBOX.into(),
+        );
+        Ok(pc)
+    }
+}
 
 /// Adds the pod-file mounts to a workload container's spec.
 pub type PodMounts = Box<dyn Fn(&mut Value)>;
@@ -76,6 +297,9 @@ struct Pod {
     sandbox_id: String,
     bundle: String,
     netns_path: String,
+    /// Which request field the pod configuration came from: `sandbox.config`
+    /// (containerd 2.5+) or `options`. Shown in the verbose status.
+    config_source: &'static str,
     spec: Value,
     runtime: Runsc,
     pid: i32,
@@ -179,24 +403,7 @@ impl Sandbox {
                 "cgroup v1 is not supported",
             ));
         }
-        let config = match &r.options {
-            None => PodSandboxConfig::default(),
-            Some(any) if shim_protos::is_type::<PodSandboxConfig>(any) => {
-                PodSandboxConfig::decode(any.value.as_slice()).map_err(|e| {
-                    ShimError::new(Kind::InvalidArgument, e.to_string())
-                        .wrap("unmarshal sandbox config")
-                })?
-            }
-            Some(any) => {
-                return Err(ShimError::new(
-                    Kind::InvalidArgument,
-                    format!(
-                        "unexpected sandbox options type {}",
-                        crate::log::go_quote(&any.type_url)
-                    ),
-                ));
-            }
-        };
+        let (config, config_source) = PodConfig::from_request(&self.id, r)?;
         if !r.rootfs.is_empty() {
             return Err(ShimError::new(
                 Kind::InvalidArgument,
@@ -210,7 +417,7 @@ impl Sandbox {
             let l = crate::log::Level::parse(&opts.log_level).map_err(ShimError::msg)?;
             crate::log::set_level(l);
         }
-        let host_ipc = ns_mode(&config, |n| n.ipc) == NamespaceMode::Node;
+        let host_ipc = config.host_ipc;
 
         // Pod files, then the spec that names them.
         let dir = format!("{bundle}/{POD_DIR}");
@@ -222,7 +429,7 @@ impl Sandbox {
             cleanup_pod_files(&format!("{}/{POD_DIR}", r.bundle_path)).await;
             Err(e)
         };
-        let mut spec = sandbox_spec(&self.id, &config, &r.netns_path, &dir, host_ipc);
+        let mut spec = sandbox_spec(&self.id, &config, &dir);
         let rewritten = {
             let mut s2 = spec.clone();
             tokio::task::spawn_blocking(move || {
@@ -327,7 +534,8 @@ impl Sandbox {
         *self.pod.borrow_mut() = Some(Pod {
             sandbox_id: self.id.clone(),
             bundle,
-            netns_path: r.netns_path.clone(),
+            netns_path: config.netns_path,
+            config_source,
             spec,
             runtime,
             pid,
@@ -350,7 +558,7 @@ impl Sandbox {
         ctx: &Ctx,
         _svc: &Rc<Service>,
         r: &sb::StartSandboxRequest,
-    ) -> Result<cri::StartSandboxResponse> {
+    ) -> Result<sb::StartSandboxResponse> {
         self.check_created(&r.sandbox_id)?;
         let runtime = self
             .runtime()
@@ -383,13 +591,17 @@ impl Sandbox {
             .ok_or_else(|| ShimError::sentinel(Kind::NotFound))?;
         pod.started = true;
         let spec = crate::log::go_json_value(&pod.spec);
-        Ok(cri::StartSandboxResponse {
+        // containerd 2.5+ reads the pod files from `attachments`; 2.3 and
+        // 2.4 read them from `spec`; older ones skip both.
+        #[allow(deprecated)]
+        Ok(sb::StartSandboxResponse {
             pid: pod.pid as u32,
             created_at: Some(to_timestamp(Some(pod.created_at))),
             spec: Some(prost_types::Any {
                 type_url: SPEC_TYPE_URL.to_string(),
                 value: spec.into_bytes(),
             }),
+            attachments: Some(attachments(&pod.pod_dir(), pod.host_ipc)),
         })
     }
 
@@ -548,6 +760,7 @@ impl Sandbox {
             info,
             created_at: Some(to_timestamp(Some(created_at))),
             exited_at: Some(to_timestamp(exit.map(|e| e.at))),
+            #[allow(deprecated)]
             extra: None,
         })
     }
@@ -693,7 +906,7 @@ fn cgroups_path(parent: &str, id: &str) -> String {
 }
 
 /// `parseDNSOptions`.
-fn resolv_conf(dns: &cri::DnsConfig) -> String {
+fn resolv_conf(dns: &Dns) -> String {
     let mut s = String::new();
     if !dns.searches.is_empty() {
         s.push_str(&format!("search {}\n", dns.searches.join(" ")));
@@ -717,40 +930,30 @@ fn bind(source: String, destination: &str, options: &[&str]) -> Value {
 /// `sandboxContainerSpec`, for a sandbox with no root container: no
 /// `process` and no `root`, so the image-derived parts (env, args, cwd) and
 /// the process OOM score adjustment have nowhere to go.
-fn sandbox_spec(
-    id: &str,
-    c: &PodSandboxConfig,
-    netns_path: &str,
-    pod_dir: &str,
-    host_ipc: bool,
-) -> Value {
-    let linux = c.linux.clone().unwrap_or_default();
-    let net = ns_mode(c, |n| n.network);
-    let pid = ns_mode(c, |n| n.pid);
-    let mut namespaces = vec![
-        json!({"type": "pid"}),
-        json!({"type": "ipc"}),
-        json!({"type": "uts"}),
-        json!({"type": "mount"}),
-    ];
-    if net != NamespaceMode::Node {
-        namespaces.push(json!({"type": "network", "path": netns_path}));
+fn sandbox_spec(id: &str, c: &PodConfig, pod_dir: &str) -> Value {
+    let mut namespaces = Vec::new();
+    for (t, host) in [
+        ("pid", c.host_pid),
+        ("ipc", c.host_ipc),
+        ("uts", c.host_uts),
+    ] {
+        if !host {
+            namespaces.push(json!({"type": t}));
+        }
     }
-    namespaces.retain(|n| {
-        let t = n["type"].as_str().unwrap_or_default();
-        !(net == NamespaceMode::Node && t == "uts"
-            || pid == NamespaceMode::Node && t == "pid"
-            || host_ipc && t == "ipc")
-    });
+    namespaces.push(json!({"type": "mount"}));
+    if !c.host_network {
+        namespaces.push(json!({"type": "network", "path": c.netns_path}));
+    }
 
     let opts = ["rbind", "ro", "nosuid", "nodev", "noexec"];
-    let shm_source = if host_ipc {
+    let shm_source = if c.host_ipc {
         DEV_SHM.to_string()
     } else {
         format!("{pod_dir}/shm")
     };
     // /dev/shm and resolv.conf as containerd mounts them for the sandbox;
-    // hosts and hostname are listed too, so that containerd after v2.1
+    // hosts and hostname are listed too, so that containerd 2.3 and 2.4
     // finds every pod file through the spec StartSandbox returns.
     let mounts = vec![
         bind(shm_source, DEV_SHM, &opts),
@@ -759,70 +962,19 @@ fn sandbox_spec(
         bind(format!("{pod_dir}/hostname"), ETC_HOSTNAME, &opts),
     ];
 
-    let mut sysctls: BTreeMap<String, String> = linux.sysctls.clone().into_iter().collect();
-    if net != NamespaceMode::Node {
-        // containerd's defaults: enable_unprivileged_ports and
-        // enable_unprivileged_icmp are on.
-        sysctls
-            .entry("net.ipv4.ip_unprivileged_port_start".into())
-            .or_insert_with(|| "0".into());
-        sysctls
-            .entry("net.ipv4.ping_group_range".into())
-            .or_insert_with(|| "0 2147483647".into());
-    }
-
-    let mut annotations = Map::new();
-    let mut pod_annotations: Vec<(&String, &String)> = c.annotations.iter().collect();
-    pod_annotations.sort();
-    for (k, v) in pod_annotations {
-        if PASSTHROUGH_PREFIXES.iter().any(|p| k.starts_with(p)) {
-            annotations.insert(k.clone(), Value::String(v.clone()));
-        }
-    }
-    if let Some(res) = &linux.resources {
-        annotations.insert(
-            "io.kubernetes.cri.sandbox-cpu-period".into(),
-            res.cpu_period.to_string().into(),
-        );
-        annotations.insert(
-            "io.kubernetes.cri.sandbox-cpu-quota".into(),
-            res.cpu_quota.to_string().into(),
-        );
-        annotations.insert(
-            "io.kubernetes.cri.sandbox-cpu-shares".into(),
-            res.cpu_shares.to_string().into(),
-        );
-        annotations.insert(
-            "io.kubernetes.cri.sandbox-memory".into(),
-            res.memory_limit_in_bytes.to_string().into(),
-        );
-    }
-    let md = c.metadata.clone().unwrap_or_default();
-    for (k, v) in [
-        (oci_rewrite::CONTAINERD_SANDBOX_ID_ANNOTATION, id),
-        ("io.kubernetes.cri.sandbox-namespace", md.namespace.as_str()),
-        (oci_rewrite::SANDBOX_UID_ANNOTATION, md.uid.as_str()),
-        ("io.kubernetes.cri.sandbox-name", md.name.as_str()),
-        (
-            oci_rewrite::SANDBOX_LOG_DIR_ANNOTATION,
-            c.log_directory.as_str(),
-        ),
-        ("io.kubernetes.cri.podsandbox.image-name", ""),
-        (
-            oci_rewrite::CONTAINER_TYPE_ANNOTATION,
-            oci_rewrite::CONTAINER_TYPE_SANDBOX,
-        ),
-    ] {
-        annotations.insert(k.to_string(), Value::String(v.to_string()));
-    }
+    let annotations: Map<String, Value> = c
+        .annotations
+        .iter()
+        .map(|(k, v)| (k.clone(), Value::String(v.clone())))
+        .collect();
 
     let mut lin = json!({
         "namespaces": namespaces,
         "resources": {"cpu": {"shares": DEFAULT_SANDBOX_CPU_SHARES}},
-        "sysctl": sysctls,
+        "sysctl": c.sysctls,
     });
-    if !linux.cgroup_parent.is_empty() {
-        lin["cgroupsPath"] = Value::String(cgroups_path(&linux.cgroup_parent, id));
+    if !c.cgroup_parent.is_empty() {
+        lin["cgroupsPath"] = Value::String(cgroups_path(&c.cgroup_parent, id));
     }
     let mut spec = json!({
         "ociVersion": "1.1.0",
@@ -830,14 +982,14 @@ fn sandbox_spec(
         "annotations": annotations,
         "linux": lin,
     });
-    if net != NamespaceMode::Node && !c.hostname.is_empty() {
+    if !c.host_uts && !c.hostname.is_empty() {
         spec["hostname"] = Value::String(c.hostname.clone());
     }
     spec
 }
 
 /// `setupSandboxFiles`, under `<bundle>/pod`, never through a symlink.
-async fn setup_pod_files(dir: &str, c: &PodSandboxConfig) -> Result<()> {
+async fn setup_pod_files(dir: &str, c: &PodConfig) -> Result<()> {
     use std::os::unix::fs::DirBuilderExt;
     if let Err(e) = std::fs::DirBuilder::new().mode(0o711).create(dir) {
         return Err(
@@ -860,7 +1012,7 @@ async fn setup_pod_files(dir: &str, c: &PodSandboxConfig) -> Result<()> {
         .map_err(|e| e.wrap("failed to write hostname"))?;
     let hosts = std::fs::read(ETC_HOSTS).map_err(|e| ShimError::from_io(&e, "open", ETC_HOSTS))?;
     write("hosts", &hosts).map_err(|e| e.wrap("failed to generate sandbox hosts file"))?;
-    let resolv = match &c.dns_config {
+    let resolv = match &c.dns {
         Some(d) => resolv_conf(d).into_bytes(),
         None => std::fs::read(RESOLV_CONF).map_err(|e| {
             ShimError::from_io(&e, "open", RESOLV_CONF).wrap("failed to copy host's resolv.conf")
@@ -868,7 +1020,7 @@ async fn setup_pod_files(dir: &str, c: &PodSandboxConfig) -> Result<()> {
     };
     write("resolv.conf", &resolv).map_err(|e| e.wrap("failed to write resolv content"))?;
 
-    if ns_mode(c, |n| n.ipc) == NamespaceMode::Node {
+    if c.host_ipc {
         std::fs::metadata(DEV_SHM).map_err(|e| {
             ShimError::from_io(&e, "stat", DEV_SHM).wrap(format!(
                 "host {} is not available for host ipc",
@@ -886,18 +1038,39 @@ async fn setup_pod_files(dir: &str, c: &PodSandboxConfig) -> Result<()> {
         mount_type: "tmpfs".into(),
         source: "shm".into(),
         target: String::new(),
-        options: vec![
-            "nosuid".into(),
-            "nodev".into(),
-            "noexec".into(),
-            "mode=1777".into(),
-            format!("size={DEFAULT_SHM_SIZE}"),
-        ],
+        options: shm_options(c.shm_size),
     };
     tokio::task::spawn_blocking(move || m.mount(Path::new(&shm)))
         .await
         .map_err(|e| ShimError::msg(e.to_string()))?
         .map_err(|e| ShimError::msg(e.to_string()).wrap("failed to mount sandbox shm"))
+}
+
+/// The pod files that containerd 2.5+ mounts into each container of the pod
+/// (`SandboxAttachments`). No namespaces: the pod's are inside the gVisor
+/// sandbox, so CRI keeps deriving the host ones from the sandbox pid. No
+/// `/dev/shm` with host IPC: CRI then mounts the node's.
+fn attachments(pod_dir: &str, host_ipc: bool) -> ctypes::SandboxAttachments {
+    let mut files = vec![
+        (ETC_HOSTNAME, "hostname"),
+        (ETC_HOSTS, "hosts"),
+        (RESOLV_CONF, "resolv.conf"),
+    ];
+    if !host_ipc {
+        files.push((DEV_SHM, "shm"));
+    }
+    ctypes::SandboxAttachments {
+        mounts: files
+            .into_iter()
+            .map(|(target, name)| ctypes::Mount {
+                r#type: "bind".into(),
+                source: format!("{pod_dir}/{name}"),
+                target: target.into(),
+                options: Vec::new(),
+            })
+            .collect(),
+        linux_namespaces: Vec::new(),
+    }
 }
 
 /// `cleanupSandboxFiles`: unmounts the pod shm and removes the pod files.
@@ -917,6 +1090,17 @@ async fn cleanup_pod_files(dir: &str) {
     .await;
 }
 
+/// The mount options of the pod's `/dev/shm` tmpfs, as containerd's.
+fn shm_options(size: u64) -> Vec<String> {
+    vec![
+        "nosuid".into(),
+        "nodev".into(),
+        "noexec".into(),
+        "mode=1777".into(),
+        format!("size={size}"),
+    ]
+}
+
 /// The verbose `info` JSON, shaped like `podsandbox`'s `SandboxInfo`.
 fn verbose_info(p: &Pod, process_status: &str) -> String {
     let v = json!({
@@ -925,6 +1109,7 @@ fn verbose_info(p: &Pod, process_status: &str) -> String {
         "netNamespaceClosed": false,
         "runtimeType": crate::RUNTIME_NAME,
         "netNamespacePath": p.netns_path,
+        "configSource": p.config_source,
         "sandboxID": p.sandbox_id,
         "runtimeSpec": p.spec,
     });
@@ -1042,7 +1227,8 @@ mod tests {
 
     #[test]
     fn spec_has_no_process_or_root_and_filters_annotations() {
-        let s = sandbox_spec("sb1", &config(), "/var/run/netns/cni-1", "/b/pod", false);
+        let c = PodConfig::from_cri("sb1", &config(), "/var/run/netns/cni-1");
+        let s = sandbox_spec("sb1", &c, "/b/pod");
         assert!(s.get("process").is_none() && s.get("root").is_none());
         let a = &s["annotations"];
         assert_eq!(a["dev.gvisor.spec.mount.a"], "1");
@@ -1056,6 +1242,11 @@ mod tests {
             "kubepods-burstable.slice:cri-containerd:sb1"
         );
         assert_eq!(s["hostname"], "web-0");
+        // CRI's defaults, which before 2.5 the shim adds.
+        assert_eq!(
+            s["linux"]["sysctl"]["net.ipv4.ip_unprivileged_port_start"],
+            "0"
+        );
         let ns: Vec<&str> = s["linux"]["namespaces"]
             .as_array()
             .unwrap()
@@ -1079,7 +1270,7 @@ mod tests {
             }),
             ..Default::default()
         });
-        let s = sandbox_spec("sb1", &c, "", "/b/pod", true);
+        let s = sandbox_spec("sb1", &PodConfig::from_cri("sb1", &c, ""), "/b/pod");
         let ns: Vec<&str> = s["linux"]["namespaces"]
             .as_array()
             .unwrap()
@@ -1107,7 +1298,7 @@ mod tests {
 
     #[test]
     fn resolv() {
-        let d = DnsConfig {
+        let d = Dns {
             servers: vec!["8.8.8.8".into(), "1.1.1.1".into()],
             searches: vec!["a.svc".into(), "svc".into()],
             options: vec!["ndots:5".into()],
@@ -1116,7 +1307,279 @@ mod tests {
             resolv_conf(&d),
             "search a.svc svc\nnameserver 8.8.8.8\nnameserver 1.1.1.1\noptions ndots:5\n"
         );
-        assert_eq!(resolv_conf(&DnsConfig::default()), "");
+        assert_eq!(resolv_conf(&Dns::default()), "");
+    }
+
+    fn ns(t: &str, scope: Scope) -> ctypes::LinuxNamespace {
+        ctypes::LinuxNamespace {
+            r#type: t.into(),
+            scope: scope as i32,
+            path: String::new(),
+        }
+    }
+
+    /// A `CreateSandboxRequest.sandbox` as containerd 2.5's CRI builds it.
+    fn sandbox(namespaces: Vec<ctypes::LinuxNamespace>) -> ctypes::Sandbox {
+        let runc = ctypes::RuncSandboxConfig {
+            sysctls: [("net.core.somaxconn".to_string(), "512".to_string())]
+                .into_iter()
+                .collect(),
+            oom_score_adj: Some(-998),
+        };
+        ctypes::Sandbox {
+            sandbox_id: "sb1".into(),
+            config: Some(ctypes::SandboxConfig {
+                hostname: "web-0".into(),
+                dns: Some(ctypes::sandbox_config::Dns {
+                    servers: vec!["8.8.8.8".into()],
+                    ..Default::default()
+                }),
+                netns_path: "/var/run/netns/cni-1".into(),
+                linux: Some(ctypes::LinuxSandboxConfig {
+                    host_cgroup_parent: "/kubepods.slice/kubepods-burstable.slice".into(),
+                    namespaces,
+                    dev_shm_size_bytes: Some(1 << 20),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            extensions: [(
+                RUNC_SANDBOX_CONFIG_KEY.to_string(),
+                shim_protos::to_any(&runc),
+            )]
+            .into_iter()
+            .collect(),
+            ..Default::default()
+        }
+    }
+
+    fn pod_config(sb: &ctypes::Sandbox) -> Result<PodConfig> {
+        // What CRI sends: the pod annotations the runtime allows, and its own.
+        let annotations = [
+            ("dev.gvisor.spec.mount.a", "1"),
+            ("example.com/allowed", "yes"),
+            ("io.kubernetes.cri.sandbox-uid", "u1"),
+            ("io.kubernetes.cri.sandbox-id", "not-the-shims-id"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+        PodConfig::from_sandbox("sb1", sb, sb.config.as_ref().unwrap(), &annotations)
+    }
+
+    #[test]
+    fn sandbox_config_is_used_as_containerd_resolved_it() {
+        let sb = sandbox(vec![
+            ns("network", Scope::Sandbox),
+            ns("uts", Scope::Sandbox),
+            ns("ipc", Scope::Sandbox),
+            ns("pid", Scope::Container),
+        ]);
+        let c = pod_config(&sb).unwrap();
+        assert_eq!(c.shm_size, 1 << 20);
+        assert_eq!(c.dns.as_ref().unwrap().servers, ["8.8.8.8"]);
+        let s = sandbox_spec("sb1", &c, "/b/pod");
+        // The annotations are the ones containerd sent, not filtered again.
+        let a = &s["annotations"];
+        assert_eq!(a["dev.gvisor.spec.mount.a"], "1");
+        assert_eq!(a["example.com/allowed"], "yes");
+        assert_eq!(a["io.kubernetes.cri.sandbox-uid"], "u1");
+        assert_eq!(a["io.kubernetes.cri.container-type"], "sandbox");
+        assert_eq!(a["io.kubernetes.cri.sandbox-id"], "sb1");
+        // The sysctls are CRI's, with no defaults added.
+        assert_eq!(s["linux"]["sysctl"], json!({"net.core.somaxconn": "512"}));
+        assert_eq!(
+            s["linux"]["cgroupsPath"],
+            "kubepods-burstable.slice:cri-containerd:sb1"
+        );
+        assert_eq!(s["hostname"], "web-0");
+        let types: Vec<&str> = s["linux"]["namespaces"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|n| n["type"].as_str().unwrap())
+            .collect();
+        assert_eq!(types, ["pid", "ipc", "uts", "mount", "network"]);
+        assert_eq!(s["linux"]["namespaces"][4]["path"], "/var/run/netns/cni-1");
+    }
+
+    #[test]
+    fn sandbox_config_node_scopes() {
+        let sb = sandbox(vec![
+            ns("network", Scope::Node),
+            ns("uts", Scope::Node),
+            ns("ipc", Scope::Node),
+            ns("pid", Scope::Node),
+        ]);
+        let c = pod_config(&sb).unwrap();
+        assert!(c.host_network && c.host_uts && c.host_ipc && c.host_pid);
+        let s = sandbox_spec("sb1", &c, "/b/pod");
+        assert_eq!(s["linux"]["namespaces"], json!([{"type": "mount"}]));
+        assert!(s.get("hostname").is_none());
+        assert_eq!(s["mounts"][0]["source"], "/dev/shm");
+    }
+
+    #[test]
+    fn sandbox_config_defaults_and_bad_scope() {
+        // No DNS message: the node's resolv.conf; an empty one: an empty file.
+        let mut sb = sandbox(Vec::new());
+        sb.config.as_mut().unwrap().dns = None;
+        sb.config.as_mut().unwrap().linux = None;
+        sb.extensions.clear();
+        let c = pod_config(&sb).unwrap();
+        assert_eq!(c.dns, None);
+        assert_eq!(c.shm_size, DEFAULT_SHM_SIZE);
+        assert!(c.sysctls.is_empty());
+        assert!(!c.host_network && !c.host_ipc);
+        sb.config.as_mut().unwrap().dns = Some(Default::default());
+        assert_eq!(pod_config(&sb).unwrap().dns, Some(Dns::default()));
+
+        // Zero is "not set".
+        sb.config.as_mut().unwrap().linux = Some(ctypes::LinuxSandboxConfig {
+            dev_shm_size_bytes: Some(0),
+            ..Default::default()
+        });
+        assert_eq!(pod_config(&sb).unwrap().shm_size, DEFAULT_SHM_SIZE);
+
+        // A scope is required, for the types the shim does not use too.
+        for bad in [
+            ns("ipc", Scope::Unspecified),
+            ns("cgroup", Scope::Unspecified),
+            ctypes::LinuxNamespace {
+                r#type: "pid".into(),
+                scope: 99,
+                path: String::new(),
+            },
+        ] {
+            let e = pod_config(&sandbox(vec![bad])).unwrap_err();
+            assert_eq!(e.kind(), Kind::InvalidArgument);
+        }
+        // Types the shim does not use are otherwise ignored.
+        let c = pod_config(&sandbox(vec![
+            ns("cgroup", Scope::Node),
+            ns("user", Scope::Sandbox),
+        ]))
+        .unwrap();
+        assert!(!c.host_network && !c.host_uts && !c.host_pid && !c.host_ipc);
+
+        let mut sb = sandbox(Vec::new());
+        sb.extensions
+            .get_mut(RUNC_SANDBOX_CONFIG_KEY)
+            .unwrap()
+            .value = vec![0xff];
+        let e = pod_config(&sb).unwrap_err();
+        assert_eq!(e.kind(), Kind::InvalidArgument);
+        assert!(e.to_string().contains("unmarshal runc sandbox config"));
+    }
+
+    #[test]
+    fn sandbox_config_mixed_scopes() {
+        // Each namespace on its own: host network and PID, pod UTS and IPC.
+        let c = pod_config(&sandbox(vec![
+            ns("network", Scope::Node),
+            ns("uts", Scope::Sandbox),
+            ns("pid", Scope::Node),
+            ns("ipc", Scope::Sandbox),
+        ]))
+        .unwrap();
+        assert!(c.host_network && !c.host_uts && c.host_pid && !c.host_ipc);
+        let s = sandbox_spec("sb1", &c, "/b/pod");
+        let ns_types: Vec<&str> = s["linux"]["namespaces"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|n| n["type"].as_str().unwrap())
+            .collect();
+        assert_eq!(ns_types, ["ipc", "uts", "mount"]);
+        assert_eq!(s["hostname"], "web-0");
+        assert_eq!(s["mounts"][0]["source"], "/b/pod/shm");
+
+        let c = pod_config(&sandbox(vec![
+            ns("network", Scope::Sandbox),
+            ns("uts", Scope::Node),
+            ns("pid", Scope::Sandbox),
+            ns("ipc", Scope::Node),
+        ]))
+        .unwrap();
+        assert!(!c.host_network && c.host_uts && !c.host_pid && c.host_ipc);
+        let s = sandbox_spec("sb1", &c, "/b/pod");
+        assert!(s.get("hostname").is_none());
+        assert_eq!(s["mounts"][0]["source"], "/dev/shm");
+    }
+
+    #[test]
+    fn config_source() {
+        let cri = shim_protos::to_any(&config());
+        let sandbox = sandbox(vec![ns("network", Scope::Node)]);
+        #[allow(deprecated)]
+        let req = |sandbox: Option<ctypes::Sandbox>, options: Option<prost_types::Any>| {
+            sb::CreateSandboxRequest {
+                sandbox_id: "sb1".into(),
+                options,
+                netns_path: "/var/run/netns/old".into(),
+                sandbox,
+                ..Default::default()
+            }
+        };
+        // containerd 2.5 sends both: the new form wins.
+        let (c, src) =
+            PodConfig::from_request("sb1", &req(Some(sandbox.clone()), Some(cri.clone()))).unwrap();
+        assert_eq!(src, "sandbox.config");
+        assert!(c.host_network);
+        assert_eq!(c.netns_path, "/var/run/netns/cni-1");
+        // A sandbox without a config (not from CRI) leaves the old fields.
+        let mut bare = sandbox.clone();
+        bare.config = None;
+        let (c, src) = PodConfig::from_request("sb1", &req(Some(bare), Some(cri.clone()))).unwrap();
+        assert_eq!(src, "options");
+        assert!(!c.host_network);
+        assert_eq!(c.netns_path, "/var/run/netns/old");
+        assert_eq!(c.hostname, "web-0");
+        // Before 2.5.
+        let (c, src) = PodConfig::from_request("sb1", &req(None, Some(cri))).unwrap();
+        assert_eq!((src, c.hostname.as_str()), ("options", "web-0"));
+        // Neither (ctr): defaults.
+        let (c, src) = PodConfig::from_request("sb1", &req(None, None)).unwrap();
+        assert_eq!((src, c.hostname.as_str()), ("options", ""));
+        assert_eq!(c.netns_path, "/var/run/netns/old");
+        // Options of another type.
+        let other = prost_types::Any {
+            type_url: "types.containerd.io/other".into(),
+            value: Vec::new(),
+        };
+        let e = PodConfig::from_request("sb1", &req(None, Some(other))).unwrap_err();
+        assert_eq!(e.kind(), Kind::InvalidArgument);
+    }
+
+    #[test]
+    fn shm_size_reaches_the_mount() {
+        let c = pod_config(&sandbox(Vec::new())).unwrap();
+        assert_eq!(shm_options(c.shm_size).last().unwrap(), "size=1048576");
+    }
+
+    #[test]
+    fn attachments_list_the_pod_files() {
+        let a = attachments("/b/pod", false);
+        let got: Vec<(&str, &str, &str)> = a
+            .mounts
+            .iter()
+            .map(|m| (m.r#type.as_str(), m.source.as_str(), m.target.as_str()))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("bind", "/b/pod/hostname", "/etc/hostname"),
+                ("bind", "/b/pod/hosts", "/etc/hosts"),
+                ("bind", "/b/pod/resolv.conf", "/etc/resolv.conf"),
+                ("bind", "/b/pod/shm", "/dev/shm"),
+            ]
+        );
+        assert!(a.mounts.iter().all(|m| m.options.is_empty()));
+        assert!(a.linux_namespaces.is_empty());
+        // With host IPC, CRI mounts the node's /dev/shm itself.
+        let a = attachments("/b/pod", true);
+        assert!(a.mounts.iter().all(|m| m.target != "/dev/shm"));
+        assert_eq!(a.mounts.len(), 3);
     }
 
     #[test]

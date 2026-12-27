@@ -66,8 +66,9 @@ logged, never fatal.
 
 ```
 crates/
-  shim-protos/              generated protobuf types (containerd/api v1.10.0,
-                            cgroups v2 stats, runtimeoptions, CRI subset); no protoc at build time
+  shim-protos/              generated protobuf types (containerd/api v1.10.0, the sandbox
+                            API from containerd main, cgroups v2 stats, runtimeoptions,
+                            CRI subset); no protoc at build time
   ttrpc-lite/               ttrpc framing, server and client on tokio
   oci-rewrite/              config.json edits: volumes, annotations, pod cgroup
   rootfs-mount/             rootfs mount and unmount (port of containerd core/mount)
@@ -365,15 +366,14 @@ this service, so it changes nothing there.
 
 ### 12.2 What the shim does
 
-- **`CreateSandbox`:** decodes `PodSandboxConfig`; generates the root spec
-  as containerd's `sandboxContainerSpec` does (hostname, namespaces, netns,
-  cgroups path, sysctls, resources, CRI annotations, and the pod's
-  `dev.gvisor.*` and `io.kubernetes.cri.*` annotations); creates the pod
+- **`CreateSandbox`:** reads the pod configuration (§12.5); generates the
+  root spec as containerd's `sandboxContainerSpec` does (hostname,
+  namespaces, netns, cgroups path, sysctls, annotations); creates the pod
   files (§12.3.1); writes `config.json` with no `process` and no `root`;
   then the usual rewriting, `runsc create --no-root-container`, sandbox
   pinning and OOM watching.
-- **`StartSandbox`:** `runsc start`, watch the sandbox pidfd, return pid and
-  `created_at`.
+- **`StartSandbox`:** `runsc start`, watch the sandbox pidfd, return pid,
+  `created_at` and the pod files (§12.5).
 - **`WaitSandbox`:** blocks until the sandbox exits. The root is not a task,
   so no `TaskExit` for it.
 - **`SandboxStatus`:** `SANDBOX_READY` or `SANDBOX_NOTREADY`, pid,
@@ -411,8 +411,9 @@ In `podsandbox` mode containerd creates `hosts`, `resolv.conf`, `hostname`
 and `/dev/shm` and bind-mounts them into every container; in shim mode the
 controller must. The shim creates them in `<sandbox bundle>/pod/` (with
 `openat2`, no symlinks): `hosts` copied from the host, `hostname` from the
-config, `resolv.conf` from `dns_config` (or the host's), and a 64 MiB tmpfs
-for `/dev/shm` unless the pod uses host IPC. At each workload container's
+config, `resolv.conf` from the pod's DNS config (or the host's), and a
+tmpfs for `/dev/shm` (64 MiB, or the size containerd 2.5 gives, §12.5)
+unless the pod uses host IPC. At each workload container's
 task `Create` it adds the bind mounts as containerd would: skip paths
 already mounted (except containerd's private `/dev/shm` tmpfs, which the
 pod's replaces), `readonly` follows `readonly_rootfs`, and `/dev/shm` gets
@@ -431,15 +432,60 @@ Read from containerd v2.1.0 and `main` (v2.4.0-348-g59228e1af):
   Ours does not read it there.
 - **Bootstrap:** after 2.1, containerd tries protobuf first and falls back
   to our JSON.
-- **Pod files after 2.1:** `StartSandboxResponse.spec` (field 3, written by
-  hand in `shim-protos::cri`) lists the pod-file mounts, which CRI then
-  uses. The task `Create` path still adds missing ones, so both generations
-  work.
+- **Pod files after 2.1:** `StartSandboxResponse.spec` lists the pod-file
+  mounts, which CRI 2.3 and 2.4 uses; 2.5 uses `attachments` (§12.5). The
+  task `Create` path still adds missing ones, so every generation works.
 - **Exit:** in shim mode containerd sends no task `Shutdown`; the shim
   exits once the sandbox is shut down and no task is left, after unmounting
   the pod shm so the bundle can be removed.
 
 Differences from `podsandbox`, since there is no root process:
 `oomScoreAdj` and image env, args and cwd are not set;
-`enable_unprivileged_ports` and `enable_unprivileged_icmp` take their
-defaults (on); user namespace options are not read.
+before 2.5, `enable_unprivileged_ports` and `enable_unprivileged_icmp`
+take their defaults (on), and from 2.5 CRI's configured values (§12.5);
+user namespace options are not applied.
+
+### 12.5 containerd 2.5: sandbox config and attachments
+
+containerd 2.5 (checked on `main` at 8a19275ea, 2026-12-26; not released
+yet) defines the contract between CRI and a sandbox shim
+(`docs/sandbox-api.md` there). The shim supports both forms:
+
+| | containerd 2.4 | containerd 2.5 |
+|---|---|---|
+| Pod configuration | `options`: the CRI `PodSandboxConfig` | `sandbox.config`: a `SandboxConfig` that CRI has resolved (`options` and `netns_path` are still sent, deprecated) |
+| Annotations | The shim passes the pod's `dev.gvisor.*` and `io.kubernetes.cri.*` annotations and builds the CRI ones | `annotations`: the pod annotations that the runtime's `pod_annotations` allows, plus the CRI ones. Used as sent |
+| Sysctls | The pod's, plus the shim's copy of CRI's defaults | The `RuncSandboxConfig` extension: the pod's with CRI's configured defaults. Used as sent |
+| `/dev/shm` size | 64 MiB | `dev_shm_size_bytes`, else 64 MiB |
+| Pod files for containers | `StartSandboxResponse.spec` | `StartSandboxResponse.attachments` |
+
+The shim uses `sandbox.config` whenever the request has one, and says so
+with `CAPABILITY_SANDBOX_CONFIG` in the bootstrap reply (still JSON: every
+containerd since 2.4 decodes the capabilities from it, older ones skip
+them). `crictl inspectp` shows which form was used as `info.configSource`.
+
+What changes for a user on 2.5: pod annotations (`dev.gvisor.*`, and
+`io.kubernetes.cri.*` ones the pod sets itself) reach the sandbox only if
+the runtime handler lists them in `pod_annotations`, as in task mode.
+Before, shim mode passed them regardless of that list. The
+`sandbox-cpu-*`, `sandbox-memory` and `podsandbox.image-name` annotations
+are no longer set; neither the shim nor runsc reads them.
+
+Choices:
+
+- **Attachments list the four pod files and no namespaces.** The pod's
+  namespaces are inside the gVisor sandbox, so the shim reports none, as a
+  VM-based shim does, and CRI keeps deriving the host ones from the sandbox
+  pid. With host IPC there is no `/dev/shm` entry: CRI mounts the node's.
+- **A namespace with `SCOPE_UNSPECIFIED` or an unknown scope is
+  rejected**, as the contract asks, whatever its type. A
+  `dev_shm_size_bytes` of 0 counts as not set.
+- **Not applied:** the pod user namespace and ID mappings (logged; also not
+  applied before), SELinux labels, `oom_score_adj` (no sandbox process of
+  the pod's to set it on) and `config.resources` (the kubelet limits the
+  pod cgroup).
+- **`UpdateSandbox`, `CheckpointSandbox`, `RestoreSandbox`** are not
+  registered, so ttrpc answers `Unimplemented`, which containerd accepts.
+
+Tests: the integration suite also runs against containerd `main`, built at
+that commit by `tools/build-containerd-main.sh`.

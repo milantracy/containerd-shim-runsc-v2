@@ -129,6 +129,9 @@ state = "$RUN_DIR/state"
     runtime_type = "$rtype"
     runtime_path = "$shim"
     sandboxer = "shim"
+    # From containerd 2.5 the pod annotations a sandbox shim gets are the
+    # ones listed here; before, the shim filters them itself.
+    pod_annotations = ["io.kubernetes.cri.shimtest"]
   [plugins."io.containerd.cri.v1.runtime".containerd.runtimes.runsc-shim.options]
     TypeUrl = "io.containerd.runsc.v1.options"
     ConfigPath = "$SHIM_CFG"

@@ -14,7 +14,10 @@
 
 //! Protobuf types generated from the `.proto` files vendored under `proto/`
 //! (containerd/api v1.10.0, containerd/cgroups v3.0.5, and gVisor's
-//! runtimeoptions). Regenerate with `cargo run -p xtask -- protos`.
+//! runtimeoptions). The sandbox service and `types/sandbox.proto` are newer:
+//! containerd `main` at 8a19275ea (2026-12-26), which becomes 2.5, for the
+//! sandbox config and attachments. Regenerate with
+//! `cargo run -p xtask -- protos`.
 
 #![allow(clippy::all, missing_docs, rustdoc::all)]
 

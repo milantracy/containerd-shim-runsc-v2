@@ -43,7 +43,10 @@ install -m 0755 "$SRC/k3s/k3s" "$DST/bin/k3s"
 for f in bridge host-local loopback portmap; do
 	install -m 0755 "$SRC/cni-plugins/bin/$f" "$DST/cni/bin/$f"
 done
-for v in 2.0.14 2.1.9 2.4.2; do
+# containerd main is there only after tools/build-containerd-main.sh.
+VERSIONS="2.0.14 2.1.9 2.4.2"
+[ -d "$SRC/containerd-main/x/bin" ] && VERSIONS="$VERSIONS main"
+for v in $VERSIONS; do
 	install -d -m 0755 "$DST/containerd-$v"
 	for f in containerd ctr containerd-shim-runc-v2; do
 		install -m 0755 "$SRC/containerd-$v/x/bin/$f" "$DST/containerd-$v/$f"
@@ -52,6 +55,6 @@ done
 chown -R root:root "$DST"
 echo "installed into $DST:"
 "$DST/bin/runsc" --version | head -1
-for v in 2.0.14 2.1.9 2.4.2; do "$DST/containerd-$v/containerd" --version; done
+for v in $VERSIONS; do "$DST/containerd-$v/containerd" --version; done
 "$DST/bin/crictl" --version
 "$DST/bin/k3s" --version | head -1

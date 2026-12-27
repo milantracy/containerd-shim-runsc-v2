@@ -7,8 +7,12 @@ pub struct CreateSandboxRequest {
     pub bundle_path: ::prost::alloc::string::String,
     #[prost(message, repeated, tag = "3")]
     pub rootfs: ::prost::alloc::vec::Vec<super::super::super::types::Mount>,
+    /// Deprecated: use `sandbox.config` instead.
+    #[deprecated]
     #[prost(message, optional, tag = "4")]
     pub options: ::core::option::Option<::prost_types::Any>,
+    /// Deprecated: use `sandbox.config.netns_path` instead.
+    #[deprecated]
     #[prost(string, tag = "5")]
     pub netns_path: ::prost::alloc::string::String,
     #[prost(map = "string, string", tag = "6")]
@@ -16,6 +20,11 @@ pub struct CreateSandboxRequest {
         ::prost::alloc::string::String,
         ::prost::alloc::string::String,
     >,
+    /// Sandbox is the sandbox metadata object as stored by containerd, including
+    /// its config and extensions. Its sandbox_id is the same as sandbox_id of
+    /// the request.
+    #[prost(message, optional, tag = "7")]
+    pub sandbox: ::core::option::Option<super::super::super::types::Sandbox>,
 }
 impl ::prost::Name for CreateSandboxRequest {
     const NAME: &'static str = "CreateSandboxRequest";
@@ -54,12 +63,22 @@ impl ::prost::Name for StartSandboxRequest {
         "/containerd.runtime.sandbox.v1.StartSandboxRequest".into()
     }
 }
-#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+#[derive(Clone, PartialEq, ::prost::Message)]
 pub struct StartSandboxResponse {
     #[prost(uint32, tag = "1")]
     pub pid: u32,
     #[prost(message, optional, tag = "2")]
     pub created_at: ::core::option::Option<::prost_types::Timestamp>,
+    /// Deprecated: use `attachments` instead.
+    #[deprecated]
+    #[prost(message, optional, tag = "3")]
+    pub spec: ::core::option::Option<::prost_types::Any>,
+    /// Attachments are the sandbox-level mounts and namespaces. The caller, such
+    /// as CRI, uses them for each container of the sandbox.
+    #[prost(message, optional, tag = "4")]
+    pub attachments: ::core::option::Option<
+        super::super::super::types::SandboxAttachments,
+    >,
 }
 impl ::prost::Name for StartSandboxResponse {
     const NAME: &'static str = "StartSandboxResponse";
@@ -134,13 +153,24 @@ impl ::prost::Name for StopSandboxResponse {
 pub struct UpdateSandboxRequest {
     #[prost(string, tag = "1")]
     pub sandbox_id: ::prost::alloc::string::String,
+    /// Deprecated: not set by containerd, use `sandbox` instead.
+    #[deprecated]
     #[prost(message, optional, tag = "2")]
     pub resources: ::core::option::Option<::prost_types::Any>,
+    /// Deprecated: not set by containerd, use `sandbox` instead.
     #[prost(map = "string, string", tag = "3")]
     pub annotations: ::std::collections::HashMap<
         ::prost::alloc::string::String,
         ::prost::alloc::string::String,
     >,
+    /// Sandbox is the updated sandbox metadata object as stored by containerd,
+    /// including its labels, config and extensions.
+    #[prost(message, optional, tag = "4")]
+    pub sandbox: ::core::option::Option<super::super::super::types::Sandbox>,
+    /// Fields are the fieldpaths of `sandbox` that have been updated.
+    /// An empty list means the whole object should be considered updated.
+    #[prost(string, repeated, tag = "5")]
+    pub fields: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
 }
 impl ::prost::Name for UpdateSandboxRequest {
     const NAME: &'static str = "UpdateSandboxRequest";
@@ -230,6 +260,8 @@ pub struct SandboxStatusResponse {
     pub created_at: ::core::option::Option<::prost_types::Timestamp>,
     #[prost(message, optional, tag = "6")]
     pub exited_at: ::core::option::Option<::prost_types::Timestamp>,
+    /// Deprecated: containerd does not use it.
+    #[deprecated]
     #[prost(message, optional, tag = "7")]
     pub extra: ::core::option::Option<::prost_types::Any>,
 }
@@ -325,5 +357,120 @@ impl ::prost::Name for SandboxMetricsResponse {
     }
     fn type_url() -> ::prost::alloc::string::String {
         "/containerd.runtime.sandbox.v1.SandboxMetricsResponse".into()
+    }
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct CheckpointSandboxRequest {
+    #[prost(string, tag = "1")]
+    pub sandbox_id: ::prost::alloc::string::String,
+    /// Path is an existing, empty local directory. The shim writes the
+    /// checkpoint to this directory and does not write outside it.
+    #[prost(string, tag = "2")]
+    pub path: ::prost::alloc::string::String,
+    /// Containers are the containers to include in the checkpoint.
+    #[prost(message, repeated, tag = "3")]
+    pub containers: ::prost::alloc::vec::Vec<
+        super::super::super::types::CheckpointSandboxContainer,
+    >,
+    /// Annotations are additional key-value options for the checkpoint.
+    #[prost(map = "string, string", tag = "4")]
+    pub annotations: ::std::collections::HashMap<
+        ::prost::alloc::string::String,
+        ::prost::alloc::string::String,
+    >,
+    /// Extensions are optional features, keyed by a unique name.
+    #[prost(map = "string, message", tag = "5")]
+    pub extensions: ::std::collections::HashMap<
+        ::prost::alloc::string::String,
+        ::prost_types::Any,
+    >,
+}
+impl ::prost::Name for CheckpointSandboxRequest {
+    const NAME: &'static str = "CheckpointSandboxRequest";
+    const PACKAGE: &'static str = "containerd.runtime.sandbox.v1";
+    fn full_name() -> ::prost::alloc::string::String {
+        "containerd.runtime.sandbox.v1.CheckpointSandboxRequest".into()
+    }
+    fn type_url() -> ::prost::alloc::string::String {
+        "/containerd.runtime.sandbox.v1.CheckpointSandboxRequest".into()
+    }
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct CheckpointSandboxResponse {
+    /// Annotations are additional key-value data about the checkpoint.
+    #[prost(map = "string, string", tag = "1")]
+    pub annotations: ::std::collections::HashMap<
+        ::prost::alloc::string::String,
+        ::prost::alloc::string::String,
+    >,
+}
+impl ::prost::Name for CheckpointSandboxResponse {
+    const NAME: &'static str = "CheckpointSandboxResponse";
+    const PACKAGE: &'static str = "containerd.runtime.sandbox.v1";
+    fn full_name() -> ::prost::alloc::string::String {
+        "containerd.runtime.sandbox.v1.CheckpointSandboxResponse".into()
+    }
+    fn type_url() -> ::prost::alloc::string::String {
+        "/containerd.runtime.sandbox.v1.CheckpointSandboxResponse".into()
+    }
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct RestoreSandboxRequest {
+    #[prost(string, tag = "1")]
+    pub sandbox_id: ::prost::alloc::string::String,
+    /// Path is a directory that CheckpointSandbox wrote. The shim does not
+    /// change the files in this directory.
+    #[prost(string, tag = "2")]
+    pub path: ::prost::alloc::string::String,
+    /// Containers are the containers to restore into the sandbox. Their names
+    /// must be the same set as the container names in the checkpoint.
+    #[prost(message, repeated, tag = "3")]
+    pub containers: ::prost::alloc::vec::Vec<
+        super::super::super::types::RestoreSandboxContainer,
+    >,
+    /// Annotations are additional key-value options for the restore.
+    #[prost(map = "string, string", tag = "4")]
+    pub annotations: ::std::collections::HashMap<
+        ::prost::alloc::string::String,
+        ::prost::alloc::string::String,
+    >,
+    /// Extensions are optional features, keyed by a unique name.
+    #[prost(map = "string, message", tag = "5")]
+    pub extensions: ::std::collections::HashMap<
+        ::prost::alloc::string::String,
+        ::prost_types::Any,
+    >,
+}
+impl ::prost::Name for RestoreSandboxRequest {
+    const NAME: &'static str = "RestoreSandboxRequest";
+    const PACKAGE: &'static str = "containerd.runtime.sandbox.v1";
+    fn full_name() -> ::prost::alloc::string::String {
+        "containerd.runtime.sandbox.v1.RestoreSandboxRequest".into()
+    }
+    fn type_url() -> ::prost::alloc::string::String {
+        "/containerd.runtime.sandbox.v1.RestoreSandboxRequest".into()
+    }
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct RestoreSandboxResponse {
+    #[prost(uint32, tag = "1")]
+    pub pid: u32,
+    #[prost(message, optional, tag = "2")]
+    pub created_at: ::core::option::Option<::prost_types::Timestamp>,
+    /// Attachments are the sandbox-level mounts and namespaces. The caller, such
+    /// as CRI, uses them for each container of the sandbox.
+    #[prost(message, optional, tag = "3")]
+    pub attachments: ::core::option::Option<
+        super::super::super::types::SandboxAttachments,
+    >,
+}
+impl ::prost::Name for RestoreSandboxResponse {
+    const NAME: &'static str = "RestoreSandboxResponse";
+    const PACKAGE: &'static str = "containerd.runtime.sandbox.v1";
+    fn full_name() -> ::prost::alloc::string::String {
+        "containerd.runtime.sandbox.v1.RestoreSandboxResponse".into()
+    }
+    fn type_url() -> ::prost::alloc::string::String {
+        "/containerd.runtime.sandbox.v1.RestoreSandboxResponse".into()
     }
 }

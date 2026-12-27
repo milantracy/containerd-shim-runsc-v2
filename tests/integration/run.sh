@@ -16,8 +16,9 @@
 # Integration suite: drives a shim through a private containerd with ctr and
 # crictl. See tests/README.md.
 #
-#   sudo tests/integration/run.sh [--shim go|rust|PATH] [--containerd VER|all]
+#   sudo tests/integration/run.sh [--shim go|rust|PATH] [--containerd VER|main|all]
 #                                 [--filter REGEX] [--debug] [--list]
+# ("all" is the released versions, without main.)
 set -uo pipefail
 
 SHIM_ARG=go
@@ -33,7 +34,7 @@ while [ $# -gt 0 ]; do
 	--filter) FILTER="$2"; shift 2 ;;
 	--debug) DEBUG=1; shift ;;
 	--list) LIST=1; shift ;;
-	-h|--help) sed -n '19,20p' "$0"; exit 0 ;;
+	-h|--help) sed -n '19,21p' "$0"; exit 0 ;;
 	*) echo "unknown argument $1" >&2; exit 2 ;;
 	esac
 done
